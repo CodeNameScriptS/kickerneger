@@ -62,7 +62,7 @@ screenGui.Parent = playerGui
 
 local frame = Instance.new("Frame")
 frame.Size = UDim2.new(0, 280, 0, 320)
-frame.Position = UDim2.new(0.85, 0, 0.15, 0)
+frame.Position = UDim2.new(0.5, -140, 0.5, -160)
 frame.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
 frame.BorderSizePixel = 0
 frame.Parent = screenGui
@@ -79,6 +79,7 @@ title.TextSize = 16
 title.Font = Enum.Font.GothamBold
 title.Text = "Kick Manager"
 title.Parent = frame
+title.TextEditable = false
 
 local titleCorner = Instance.new("UICorner")
 titleCorner.CornerRadius = UDim.new(0, 8)
@@ -88,9 +89,10 @@ local draggingGui = false
 local dragOffset = Vector2.new(0, 0)
 
 title.InputBegan:Connect(function(input, gameProcessed)
-    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+    if input.UserInputType == Enum.UserInputType.MouseButton1 and not gameProcessed then
         draggingGui = true
-        dragOffset = UserInputService:GetMouseLocation() - frame.AbsolutePosition
+        local mouse = Players:GetLocalPlayer():GetMouse()
+        dragOffset = Vector2.new(mouse.X, mouse.Y) - Vector2.new(frame.AbsolutePosition.X, frame.AbsolutePosition.Y)
     end
 end)
 
@@ -103,7 +105,9 @@ end)
 RunService.RenderStepped:Connect(function()
     if draggingGui then
         local mouse = Players:GetLocalPlayer():GetMouse()
-        frame.Position = UDim2.new(0, mouse.X - dragOffset.X, 0, mouse.Y - dragOffset.Y)
+        local newX = mouse.X - dragOffset.X
+        local newY = mouse.Y - dragOffset.Y
+        frame.Position = UDim2.new(0, newX, 0, newY)
     end
 end)
 
