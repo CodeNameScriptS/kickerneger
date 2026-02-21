@@ -1,0 +1,809 @@
+-- Bee Swarm Simulator Auto-Kick with Discord Webhook Notifications
+-- Tracks players and sends Discord notifications when kicks occur
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+
+-- Configuration
+local UPDATE_INTERVAL = 30 -- Check every 30 seconds
+local DEBUG_MODE = true -- Set to false to disable console output
+
+-- Discord Webhook Configuration
+local DISCORD_WEBHOOK_URL = "" -- Set your Discord webhook URL here
+local SEND_DISCORD_NOTIFICATIONS = false -- Will be set to true when webhook is valid
+
+-- Get the local player (script executor)
+local localPlayer = Players.LocalPlayer
+local playerGui = localPlayer:WaitForChild("PlayerGui")
+local executorName = localPlayer.Name
+
+-- Storage for tracking data
+local playerTrackingHistory = {} -- Stores historical data for each player
+local playerKickHistory = {} -- Tracks who has been kicked
+local lastUpdate = tick()
+
+-- Settings
+local KICK_THRESHOLD = 5 -- Kick if average hive level is at or below this
+local KICK_ENABLED = true -- Set to false to disable auto-kick
+
+-- Function to safely get value from IntValue, StringValue, or similar
+local function safeGetValue(instance)
+    if not instance then return nil end
+    if instance:IsA("IntValue") or instance:IsA("NumberValue") then
+        return instance.Value
+    elseif instance:IsA("StringValue") then
+        return instance.Value
+    end
+    return nil
+end
+
+-- Function to get hive level data from a player
+local function getHiveLevelData(player)
+    local hiveData = {
+        playerName = player.Name,
+        displayName = player.DisplayName,
+        userId = player.UserId,
+        avgHiveLevel = 0,
+        highestBeeLevel = 0,
+        totalBeeLevels = 0,
+        beeCount = 0,
+        hiveStats = {},
+        timestamp = os.time()
+    }
+    
+    local character = player.Character
+    if not character then
+        return hiveData
+    end
+    
+    -- Try multiple possible locations for hive data
+    local leaderstats = player:FindFirstChild("leaderstats")
+    if leaderstats then
+        local hiveLevel = leaderstats:FindFirstChild("Hive Level") or leaderstats:FindFirstChild("HiveLevel")
+        local avgLevel = leaderstats:FindFirstChild("Average Hive Level") or leaderstats:FindFirstChild("AvgHiveLevel")
+        
+        if hiveLevel then
+            hiveData.avgHiveLevel = safeGetValue(hiveLevel) or 0
+        end
+        if avgLevel then
+            hiveData.avgHiveLevel = safeGetValue(avgLevel) or hiveData.avgHiveLevel
+        end
+        
+        for _, stat in pairs(leaderstats:GetChildren()) do
+            local value = safeGetValue(stat)
+            if value then
+                hiveData.hiveStats[stat.Name] = value
+            end
+        end
+    end
+    
+    local playerFolder = character:FindFirstChild("PlayerData") or character:FindFirstChild("SaveFolder")
+    if playerFolder then
+        local bees = playerFolder:FindFirstChild("Bees")
+        if bees then
+            for _, bee in pairs(bees:GetChildren()) do
+                local level = bee:FindFirstChild("Level")
+                if level then
+                    local beeLevel = safeGetValue(level) or 1
+                    hiveData.totalBeeLevels = hiveData.totalBeeLevels + beeLevel
+                    hiveData.beeCount = hiveData.beeCount + 1
+                    
+                    if beeLevel > hiveData.highestBeeLevel then
+                        hiveData.highestBeeLevel = beeLevel
+                    end
+                end
+            end
+            
+            if hiveData.beeCount > 0 then
+                hiveData.avgHiveLevel = math.floor(hiveData.totalBeeLevels / hiveData.beeCount)
+            end
+        end
+    end
+    
+    return hiveData
+end
+
+-- Function to send Discord notification
+local function sendDiscordNotification(playerData, kickedCount)
+    if not SEND_DISCORD_NOTIFICATIONS or DISCORD_WEBHOOK_URL == "" then
+        return
+    end
+    
+    local embedColor = 16711680 -- Red
+    
+    local payload = {
+        embeds = {
+            {
+                title = "鈿狅笍 Player Kicked from Server",
+                description = "A player has been removed due to low hive level",
+                color = embedColor,
+                fields = {
+                    {
+                        name = "馃懁 Player Name",
+                        value = playerData.displayName,
+                        inline = true
+                    },
+                    {
+                        name = "馃啍 User ID",
+                        value = tostring(playerData.userId),
+                        inline = true
+                    },
+                    {
+                        name = "馃搳 Average Hive Level",
+                        value = tostring(playerData.avgHiveLevel),
+                        inline = true
+                    },
+                    {
+                        name = "鈿狅笍 Threshold",
+                        value = tostring(KICK_THRESHOLD),
+                        inline = true
+                    },
+                    {
+                        name = "馃悵 Total Bees",
+                        value = tostring(playerData.beeCount),
+                        inline = true
+                    },
+                    {
+                        name = "馃搱 Highest Bee Level",
+                        value = tostring(playerData.highestBeeLevel),
+                        inline = true
+                    }
+                },
+                footer = {
+                    text = "Bee Swarm Simulator | Kick Manager | Total Kicked: " .. kickedCount
+                },
+                timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ")
+            }
+        }
+    }
+    
+    local success, err = pcall(function()
+        HttpService:PostAsync(DISCORD_WEBHOOK_URL, HttpService:JSONEncode(payload), Enum.HttpContentType.ApplicationJson)
+    end)
+    
+    if not success and DEBUG_MODE then
+        print("[Discord] Failed to send notification: " .. tostring(err))
+    elseif success and DEBUG_MODE then
+        print("[Discord] Notification sent successfully!")
+    end
+end
+
+-- Function to send Discord server update
+local function sendDiscordServerUpdate(trackedPlayers, kickedPlayers)
+    if not SEND_DISCORD_NOTIFICATIONS or DISCORD_WEBHOOK_URL == "" then
+        return
+    end
+    
+    if #kickedPlayers == 0 then
+        return
+    end
+    
+    -- Calculate statistics
+    local totalLevel = 0
+    local highest = 0
+    local lowest = 999
+    
+    for _, playerData in ipairs(trackedPlayers) do
+        totalLevel = totalLevel + playerData.avgHiveLevel
+        if playerData.avgHiveLevel > highest then
+            highest = playerData.avgHiveLevel
+        end
+        if playerData.avgHiveLevel < lowest then
+            lowest = playerData.avgHiveLevel
+        end
+    end
+    
+    local serverAvg = #trackedPlayers > 0 and math.floor(totalLevel / #trackedPlayers) or 0
+    
+    -- Build kicked players list
+    local kickedList = ""
+    for i, kicked in ipairs(kickedPlayers) do
+        kickedList = kickedList .. string.format("%d. **%s** (Level %d)\n", i, kicked.name, kicked.level)
+    end
+    
+    local payload = {
+        embeds = {
+            {
+                title = "馃搳 Server Kick Report - " .. os.date("%Y-%m-%d %H:%M:%S"),
+                description = "Automated kick summary for this check cycle",
+                color = 16711680, -- Red
+                fields = {
+                    {
+                        name = "馃毃 Players Kicked",
+                        value = tostring(#kickedPlayers),
+                        inline = true
+                    },
+                    {
+                        name = "馃懃 Total Server Players",
+                        value = tostring(#trackedPlayers),
+                        inline = true
+                    },
+                    {
+                        name = "馃搱 Server Avg Level",
+                        value = tostring(serverAvg),
+                        inline = true
+                    },
+                    {
+                        name = "馃敐 Highest Level",
+                        value = tostring(highest),
+                        inline = true
+                    },
+                    {
+                        name = "馃敾 Lowest Level",
+                        value = tostring(lowest),
+                        inline = true
+                    },
+                    {
+                        name = "鈿狅笍 Kick Threshold",
+                        value = tostring(KICK_THRESHOLD),
+                        inline = true
+                    },
+                    {
+                        name = "馃憿 Kicked Players",
+                        value = kickedList == "" and "None" or kickedList,
+                        inline = false
+                    }
+                },
+                footer = {
+                    text = "Bee Swarm Simulator | Kick Manager"
+                },
+                timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ")
+            }
+        }
+    }
+    
+    local success, err = pcall(function()
+        HttpService:PostAsync(DISCORD_WEBHOOK_URL, HttpService:JSONEncode(payload), Enum.HttpContentType.ApplicationJson)
+    end)
+    
+    if not success and DEBUG_MODE then
+        print("[Discord] Failed to send server update: " .. tostring(err))
+    elseif success and DEBUG_MODE then
+        print("[Discord] Server update sent successfully!")
+    end
+end
+
+-- Function to validate Discord webhook
+local function validateDiscordWebhook(webhookUrl)
+    if webhookUrl == "" then
+        return false
+    end
+    
+    local success, err = pcall(function()
+        local testPayload = {
+            embeds = {
+                {
+                    title = "鉁� Webhook Connection Test",
+                    description = "Discord webhook is configured correctly!",
+                    color = 65280, -- Green
+                    footer = {
+                        text = "Bee Swarm Simulator | Kick Manager"
+                    }
+                }
+            }
+        }
+        HttpService:PostAsync(webhookUrl, HttpService:JSONEncode(testPayload), Enum.HttpContentType.ApplicationJson)
+    end)
+    
+    return success
+end
+
+-- Function to kick a player
+local function kickPlayer(player, reason)
+    if player and player.Parent then
+        player:Kick(reason)
+        playerKickHistory[player.Name] = {
+            displayName = player.DisplayName,
+            userId = player.UserId,
+            kickReason = reason,
+            kickTime = os.time()
+        }
+        
+        if DEBUG_MODE then
+            print("[Auto-Kick] Kicked " .. player.DisplayName .. " - " .. reason)
+        end
+    end
+end
+
+-- Function to track all players and auto-kick low levels
+local function trackAndKickPlayers()
+    local trackedPlayers = {}
+    local kickedPlayers = {}
+    
+    for _, player in pairs(Players:GetPlayers()) do
+        if player.Name ~= executorName then
+            local hiveData = getHiveLevelData(player)
+            table.insert(trackedPlayers, hiveData)
+            
+            if not playerTrackingHistory[player.Name] then
+                playerTrackingHistory[player.Name] = {
+                    displayName = player.DisplayName,
+                    userId = player.UserId,
+                    history = {}
+                }
+            end
+            
+            table.insert(playerTrackingHistory[player.Name].history, hiveData)
+            
+            if KICK_ENABLED and hiveData.avgHiveLevel <= KICK_THRESHOLD then
+                local reason = string.format("Kicked by system: Average hive level (%d) is below minimum (%d)", hiveData.avgHiveLevel, KICK_THRESHOLD)
+                kickPlayer(player, reason)
+                
+                table.insert(kickedPlayers, {
+                    name = player.DisplayName,
+                    level = hiveData.avgHiveLevel,
+                    data = hiveData
+                })
+                
+                -- Send Discord notification for this kick
+                sendDiscordNotification(hiveData, #playerKickHistory)
+            end
+        end
+    end
+    
+    table.sort(trackedPlayers, function(a, b)
+        return a.avgHiveLevel > b.avgHiveLevel
+    end)
+    
+    return trackedPlayers, kickedPlayers
+end
+
+-- Create the GUI
+local function createGUI()
+    local screenGui = Instance.new("ScreenGui")
+    screenGui.Name = "KickThresholdGUI"
+    screenGui.ResetOnSpawn = false
+    screenGui.Parent = playerGui
+    
+    -- Main Frame
+    local mainFrame = Instance.new("Frame")
+    mainFrame.Name = "MainFrame"
+    mainFrame.Size = UDim2.new(0, 450, 0, 650)
+    mainFrame.Position = UDim2.new(0.5, -225, 0.5, -325)
+    mainFrame.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
+    mainFrame.BorderSizePixel = 0
+    mainFrame.Parent = screenGui
+    
+    -- Add corner radius
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 10)
+    corner.Parent = mainFrame
+    
+    -- Title
+    local titleLabel = Instance.new("TextLabel")
+    titleLabel.Name = "TitleLabel"
+    titleLabel.Size = UDim2.new(1, 0, 0, 40)
+    titleLabel.Position = UDim2.new(0, 0, 0, 0)
+    titleLabel.BackgroundColor3 = Color3.fromRGB(45, 45, 45)
+    titleLabel.BorderSizePixel = 0
+    titleLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+    titleLabel.TextSize = 18
+    titleLabel.Font = Enum.Font.GothamBold
+    titleLabel.Text = "馃殌 Hive Level Kick Manager"
+    titleLabel.Parent = mainFrame
+    
+    local titleCorner = Instance.new("UICorner")
+    titleCorner.CornerRadius = UDim.new(0, 10)
+    titleCorner.Parent = titleLabel
+    
+    -- Status Label
+    local statusLabel = Instance.new("TextLabel")
+    statusLabel.Name = "StatusLabel"
+    statusLabel.Size = UDim2.new(1, -20, 0, 30)
+    statusLabel.Position = UDim2.new(0, 10, 0, 50)
+    statusLabel.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+    statusLabel.BorderSizePixel = 0
+    statusLabel.TextColor3 = Color3.fromRGB(100, 255, 100)
+    statusLabel.TextSize = 14
+    statusLabel.Font = Enum.Font.Gotham
+    statusLabel.Text = "Status: " .. (KICK_ENABLED and "鉁� ENABLED" or "鉂� DISABLED")
+    statusLabel.Parent = mainFrame
+    
+    -- Discord Status Label
+    local discordStatusLabel = Instance.new("TextLabel")
+    discordStatusLabel.Name = "DiscordStatusLabel"
+    discordStatusLabel.Size = UDim2.new(1, -20, 0, 30)
+    discordStatusLabel.Position = UDim2.new(0, 10, 0, 85)
+    discordStatusLabel.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+    discordStatusLabel.BorderSizePixel = 0
+    discordStatusLabel.TextColor3 = Color3.fromRGB(255, 100, 100)
+    discordStatusLabel.TextSize = 14
+    discordStatusLabel.Font = Enum.Font.Gotham
+    discordStatusLabel.Text = "Discord: " .. (SEND_DISCORD_NOTIFICATIONS and "鉁� CONNECTED" or "鉂� NOT CONFIGURED")
+    discordStatusLabel.Parent = mainFrame
+    
+    -- Separator
+    local separator1 = Instance.new("Frame")
+    separator1.Size = UDim2.new(1, -20, 0, 1)
+    separator1.Position = UDim2.new(0, 10, 0, 120)
+    separator1.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+    separator1.BorderSizePixel = 0
+    separator1.Parent = mainFrame
+    
+    -- Webhook Input Label
+    local webhookLabel = Instance.new("TextLabel")
+    webhookLabel.Name = "WebhookLabel"
+    webhookLabel.Size = UDim2.new(1, -20, 0, 25)
+    webhookLabel.Position = UDim2.new(0, 10, 0, 135)
+    webhookLabel.BackgroundColor3 = Color3.TRANSPARENT
+    webhookLabel.BorderSizePixel = 0
+    webhookLabel.TextColor3 = Color3.fromRGB(200, 200, 200)
+    webhookLabel.TextSize = 12
+    webhookLabel.Font = Enum.Font.Gotham
+    webhookLabel.Text = "Discord Webhook URL:"
+    webhookLabel.TextXAlignment = Enum.TextXAlignment.Left
+    webhookLabel.Parent = mainFrame
+    
+    -- Webhook Input Box
+    local webhookInput = Instance.new("TextBox")
+    webhookInput.Name = "WebhookInput"
+    webhookInput.Size = UDim2.new(1, -20, 0, 35)
+    webhookInput.Position = UDim2.new(0, 10, 0, 160)
+    webhookInput.BackgroundColor3 = Color3.fromRGB(50, 50, 50)
+    webhookInput.BorderSizePixel = 0
+    webhookInput.TextColor3 = Color3.fromRGB(200, 200, 200)
+    webhookInput.TextSize = 11
+    webhookInput.Font = Enum.Font.Gotham
+    webhookInput.PlaceholderText = "Paste your Discord webhook URL here..."
+    webhookInput.PlaceholderColor3 = Color3.fromRGB(100, 100, 100)
+    webhookInput.TextWrapped = true
+    webhookInput.ClearTextOnFocus = false
+    webhookInput.Parent = mainFrame
+    
+    local webhookInputCorner = Instance.new("UICorner")
+    webhookInputCorner.CornerRadius = UDim.new(0, 5)
+    webhookInputCorner.Parent = webhookInput
+    
+    -- Connect Button
+    local connectButton = Instance.new("TextButton")
+    connectButton.Name = "ConnectButton"
+    connectButton.Size = UDim2.new(1, -20, 0, 35)
+    connectButton.Position = UDim2.new(0, 10, 0, 200)
+    connectButton.BackgroundColor3 = Color3.fromRGB(100, 150, 255)
+    connectButton.BorderSizePixel = 0
+    connectButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+    connectButton.TextSize = 14
+    connectButton.Font = Enum.Font.GothamBold
+    connectButton.Text = "馃敆 Connect Discord"
+    connectButton.Parent = mainFrame
+    
+    local connectCorner = Instance.new("UICorner")
+    connectCorner.CornerRadius = UDim.new(0, 5)
+    connectCorner.Parent = connectButton
+    
+    -- Separator
+    local separator2 = Instance.new("Frame")
+    separator2.Size = UDim2.new(1, -20, 0, 1)
+    separator2.Position = UDim2.new(0, 10, 0, 245)
+    separator2.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+    separator2.BorderSizePixel = 0
+    separator2.Parent = mainFrame
+    
+    -- Threshold Label
+    local thresholdLabel = Instance.new("TextLabel")
+    thresholdLabel.Name = "ThresholdLabel"
+    thresholdLabel.Size = UDim2.new(1, -20, 0, 30)
+    thresholdLabel.Position = UDim2.new(0, 10, 0, 260)
+    thresholdLabel.BackgroundColor3 = Color3.TRANSPARENT
+    thresholdLabel.BorderSizePixel = 0
+    thresholdLabel.TextColor3 = Color3.fromRGB(200, 200, 200)
+    thresholdLabel.TextSize = 14
+    thresholdLabel.Font = Enum.Font.Gotham
+    thresholdLabel.Text = "Minimum Average Hive Level:"
+    thresholdLabel.TextXAlignment = Enum.TextXAlignment.Left
+    thresholdLabel.Parent = mainFrame
+    
+    -- Current Threshold Display
+    local currentThresholdLabel = Instance.new("TextLabel")
+    currentThresholdLabel.Name = "CurrentThresholdLabel"
+    currentThresholdLabel.Size = UDim2.new(1, -20, 0, 35)
+    currentThresholdLabel.Position = UDim2.new(0, 10, 0, 290)
+    currentThresholdLabel.BackgroundColor3 = Color3.fromRGB(50, 50, 50)
+    currentThresholdLabel.BorderSizePixel = 0
+    currentThresholdLabel.TextColor3 = Color3.fromRGB(255, 200, 50)
+    currentThresholdLabel.TextSize = 24
+    currentThresholdLabel.Font = Enum.Font.GothamBold
+    currentThresholdLabel.Text = KICK_THRESHOLD
+    currentThresholdLabel.Parent = mainFrame
+    
+    local thresholdCorner = Instance.new("UICorner")
+    thresholdCorner.CornerRadius = UDim.new(0, 5)
+    thresholdCorner.Parent = currentThresholdLabel
+    
+    -- Slider
+    local sliderFrame = Instance.new("Frame")
+    sliderFrame.Name = "SliderFrame"
+    sliderFrame.Size = UDim2.new(1, -20, 0, 50)
+    sliderFrame.Position = UDim2.new(0, 10, 0, 335)
+    sliderFrame.BackgroundColor3 = Color3.TRANSPARENT
+    sliderFrame.BorderSizePixel = 0
+    sliderFrame.Parent = mainFrame
+    
+    local sliderBg = Instance.new("Frame")
+    sliderBg.Name = "SliderBg"
+    sliderBg.Size = UDim2.new(1, 0, 0, 8)
+    sliderBg.Position = UDim2.new(0, 0, 0.5, -4)
+    sliderBg.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+    sliderBg.BorderSizePixel = 0
+    sliderBg.Parent = sliderFrame
+    
+    local sliderBgCorner = Instance.new("UICorner")
+    sliderBgCorner.CornerRadius = UDim.new(0, 4)
+    sliderBgCorner.Parent = sliderBg
+    
+    local sliderButton = Instance.new("TextButton")
+    sliderButton.Name = "SliderButton"
+    sliderButton.Size = UDim2.new(0, 20, 0, 20)
+    sliderButton.Position = UDim2.new((KICK_THRESHOLD / 25), -10, 0.5, -10)
+    sliderButton.BackgroundColor3 = Color3.fromRGB(100, 255, 100)
+    sliderButton.BorderSizePixel = 0
+    sliderButton.TextSize = 0
+    sliderButton.Parent = sliderFrame
+    
+    local sliderCorner = Instance.new("UICorner")
+    sliderCorner.CornerRadius = UDim.new(0, 10)
+    sliderCorner.Parent = sliderButton
+    
+    -- Min/Max labels
+    local minLabel = Instance.new("TextLabel")
+    minLabel.Size = UDim2.new(0, 20, 0, 20)
+    minLabel.Position = UDim2.new(0, 0, 0, 0)
+    minLabel.BackgroundColor3 = Color3.TRANSPARENT
+    minLabel.BorderSizePixel = 0
+    minLabel.TextColor3 = Color3.fromRGB(150, 150, 150)
+    minLabel.TextSize = 12
+    minLabel.Font = Enum.Font.Gotham
+    minLabel.Text = "0"
+    minLabel.Parent = sliderFrame
+    
+    local maxLabel = Instance.new("TextLabel")
+    maxLabel.Size = UDim2.new(0, 20, 0, 20)
+    maxLabel.Position = UDim2.new(1, -20, 0, 0)
+    maxLabel.BackgroundColor3 = Color3.TRANSPARENT
+    maxLabel.BorderSizePixel = 0
+    maxLabel.TextColor3 = Color3.fromRGB(150, 150, 150)
+    maxLabel.TextSize = 12
+    maxLabel.Font = Enum.Font.Gotham
+    maxLabel.Text = "25"
+    maxLabel.Parent = sliderFrame
+    
+    -- Separator
+    local separator3 = Instance.new("Frame")
+    separator3.Size = UDim2.new(1, -20, 0, 1)
+    separator3.Position = UDim2.new(0, 10, 0, 390)
+    separator3.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+    separator3.BorderSizePixel = 0
+    separator3.Parent = mainFrame
+    
+    -- Toggle Button
+    local toggleButton = Instance.new("TextButton")
+    toggleButton.Name = "ToggleButton"
+    toggleButton.Size = UDim2.new(1, -20, 0, 40)
+    toggleButton.Position = UDim2.new(0, 10, 0, 405)
+    toggleButton.BackgroundColor3 = KICK_ENABLED and Color3.fromRGB(100, 255, 100) or Color3.fromRGB(255, 100, 100)
+    toggleButton.BorderSizePixel = 0
+    toggleButton.TextColor3 = Color3.fromRGB(0, 0, 0)
+    toggleButton.TextSize = 16
+    toggleButton.Font = Enum.Font.GothamBold
+    toggleButton.Text = KICK_ENABLED and "鉁� KICK ENABLED" or "鉂� KICK DISABLED"
+    toggleButton.Parent = mainFrame
+    
+    local toggleCorner = Instance.new("UICorner")
+    toggleCorner.CornerRadius = UDim.new(0, 5)
+    toggleCorner.Parent = toggleButton
+    
+    -- Info Box
+    local infoBox = Instance.new("TextLabel")
+    infoBox.Name = "InfoBox"
+    infoBox.Size = UDim2.new(1, -20, 0, 90)
+    infoBox.Position = UDim2.new(0, 10, 0, 450)
+    infoBox.BackgroundColor3 = Color3.fromRGB(50, 50, 50)
+    infoBox.BorderSizePixel = 0
+    infoBox.TextColor3 = Color3.fromRGB(200, 200, 200)
+    infoBox.TextSize = 12
+    infoBox.Font = Enum.Font.Gotham
+    infoBox.TextWrapped = true
+    infoBox.TextXAlignment = Enum.TextXAlignment.Left
+    infoBox.TextYAlignment = Enum.TextYAlignment.Top
+    infoBox.Padding = UDim.new(0, 10)
+    infoBox.Text = "馃搳 Server Info:\n鈥� Auto-checks every 30 seconds\n鈥� Discord notifications for kicks\n鈥� Paste webhook URL to enable Discord"
+    infoBox.Parent = mainFrame
+    
+    local infoCorner = Instance.new("UICorner")
+    infoCorner.CornerRadius = UDim.new(0, 5)
+    infoCorner.Parent = infoBox
+    
+    -- Close Button
+    local closeButton = Instance.new("TextButton")
+    closeButton.Name = "CloseButton"
+    closeButton.Size = UDim2.new(0, 30, 0, 30)
+    closeButton.Position = UDim2.new(1, -40, 0, 10)
+    closeButton.BackgroundColor3 = Color3.fromRGB(255, 100, 100)
+    closeButton.BorderSizePixel = 0
+    closeButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+    closeButton.TextSize = 18
+    closeButton.Font = Enum.Font.GothamBold
+    closeButton.Text = "鉁�"
+    closeButton.Parent = mainFrame
+    
+    local closeCorner = Instance.new("UICorner")
+    closeCorner.CornerRadius = UDim.new(0, 5)
+    closeCorner.Parent = closeButton
+    
+    closeButton.MouseButton1Click:Connect(function()
+        screenGui:Destroy()
+    end)
+    
+    -- Connect Discord button
+    connectButton.MouseButton1Click:Connect(function()
+        local webhookUrl = webhookInput.Text
+        
+        if webhookUrl == "" then
+            discordStatusLabel.Text = "Discord: 鉂� URL IS EMPTY"
+            discordStatusLabel.TextColor3 = Color3.fromRGB(255, 100, 100)
+            return
+        end
+        
+        connectButton.Text = "馃敆 Testing..."
+        connectButton.BackgroundColor3 = Color3.fromRGB(255, 200, 100)
+        
+        if validateDiscordWebhook(webhookUrl) then
+            DISCORD_WEBHOOK_URL = webhookUrl
+            SEND_DISCORD_NOTIFICATIONS = true
+            discordStatusLabel.Text = "Discord: 鉁� CONNECTED"
+            discordStatusLabel.TextColor3 = Color3.fromRGB(100, 255, 100)
+            connectButton.Text = "鉁� Connected!"
+            connectButton.BackgroundColor3 = Color3.fromRGB(100, 255, 100)
+            
+            if DEBUG_MODE then
+                print("[Discord] Webhook successfully connected!")
+            end
+            
+            wait(2)
+            connectButton.Text = "馃敆 Connect Discord"
+            connectButton.BackgroundColor3 = Color3.fromRGB(100, 150, 255)
+        else
+            discordStatusLabel.Text = "Discord: 鉂� INVALID URL"
+            discordStatusLabel.TextColor3 = Color3.fromRGB(255, 100, 100)
+            connectButton.Text = "鉂� Failed!"
+            connectButton.BackgroundColor3 = Color3.fromRGB(255, 100, 100)
+            
+            if DEBUG_MODE then
+                print("[Discord] Failed to validate webhook URL")
+            end
+            
+            wait(2)
+            connectButton.Text = "馃敆 Connect Discord"
+            connectButton.BackgroundColor3 = Color3.fromRGB(100, 150, 255)
+        end
+    end)
+    
+    -- Slider interaction
+    local dragging = false
+    sliderButton.MouseButton1Down:Connect(function()
+        dragging = true
+    end)
+    
+    UserInputService.InputEnded:Connect(function(input, gameProcessed)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging = false
+        end
+    end)
+    
+    RunService.RenderStepped:Connect(function()
+        if dragging then
+            local mouse = Players:GetLocalPlayer():GetMouse()
+            local sliderSize = sliderFrame.AbsoluteSize.X
+            local sliderPos = sliderFrame.AbsolutePosition.X
+            local mouseX = mouse.X
+            
+            local relativePos = mouseX - sliderPos
+            relativePos = math.max(0, math.min(relativePos, sliderSize))
+            
+            local percentage = relativePos / sliderSize
+            local newThreshold = math.floor(percentage * 25)
+            newThreshold = math.max(0, math.min(newThreshold, 25))
+            
+            KICK_THRESHOLD = newThreshold
+            currentThresholdLabel.Text = tostring(newThreshold)
+            sliderButton.Position = UDim2.new(percentage, -10, 0.5, -10)
+        end
+    end)
+    
+    -- Toggle button
+    toggleButton.MouseButton1Click:Connect(function()
+        KICK_ENABLED = not KICK_ENABLED
+        toggleButton.Text = KICK_ENABLED and "鉁� KICK ENABLED" or "鉂� KICK DISABLED"
+        toggleButton.BackgroundColor3 = KICK_ENABLED and Color3.fromRGB(100, 255, 100) or Color3.fromRGB(255, 100, 100)
+        statusLabel.Text = "Status: " .. (KICK_ENABLED and "鉁� ENABLED" or "鉂� DISABLED")
+        
+        if DEBUG_MODE then
+            print("[GUI] Auto-kick " .. (KICK_ENABLED and "ENABLED" or "DISABLED"))
+        end
+    end)
+    
+    print("[GUI] Kick Threshold GUI with Discord created successfully!")
+    return screenGui
+end
+
+-- Main tracking loop
+RunService.Heartbeat:Connect(function()
+    if tick() - lastUpdate >= UPDATE_INTERVAL then
+        local trackedPlayers, kickedPlayers = trackAndKickPlayers()
+        
+        -- Send Discord server update if there were kicks
+        if #kickedPlayers > 0 then
+            sendDiscordServerUpdate(trackedPlayers, kickedPlayers)
+        end
+        
+        lastUpdate = tick()
+    end
+end)
+
+-- Handle new players joining
+Players.PlayerAdded:Connect(function(player)
+    if player.Name ~= executorName then
+        if DEBUG_MODE then
+            print("[Tracker] " .. player.DisplayName .. " joined the server")
+        end
+    end
+end)
+
+-- Handle players leaving
+Players.PlayerRemoving:Connect(function(player)
+    if player.Name ~= executorName then
+        if DEBUG_MODE then
+            print("[Tracker] " .. player.DisplayName .. " left the server")
+        end
+    end
+end)
+
+-- Export functions
+_G.GetCurrentThreshold = function()
+    return KICK_THRESHOLD
+end
+
+_G.SetKickThreshold = function(threshold)
+    KICK_THRESHOLD = math.max(0, math.min(threshold, 25))
+    if DEBUG_MODE then
+        print("[GUI] Threshold set to: " .. KICK_THRESHOLD)
+    end
+end
+
+_G.SetDiscordWebhook = function(webhookUrl)
+    if validateDiscordWebhook(webhookUrl) then
+        DISCORD_WEBHOOK_URL = webhookUrl
+        SEND_DISCORD_NOTIFICATIONS = true
+        if DEBUG_MODE then
+            print("[Discord] Webhook set successfully!")
+        end
+        return true
+    else
+        if DEBUG_MODE then
+            print("[Discord] Invalid webhook URL!")
+        end
+        return false
+    end
+end
+
+_G.ToggleAutoKick = function()
+    KICK_ENABLED = not KICK_ENABLED
+    if DEBUG_MODE then
+        print("[GUI] Auto-kick " .. (KICK_ENABLED and "ENABLED" or "DISABLED"))
+    end
+end
+
+_G.GetDiscordStatus = function()
+    return SEND_DISCORD_NOTIFICATIONS
+end
+
+-- Create the GUI
+createGUI()
+
+print("[Auto-Kick Manager] Script loaded successfully!")
+print("[Auto-Kick Manager] GUI with Discord Webhook Support created!")
+print("[Auto-Kick Manager] Current Threshold: " .. KICK_THRESHOLD)
+print("[Auto-Kick Manager] Current Status: " .. (KICK_ENABLED and "ENABLED" or "DISABLED"))
+print("[Auto-Kick Manager] Discord Status: " .. (SEND_DISCORD_NOTIFICATIONS and "CONNECTED" or "NOT CONFIGURED"))
